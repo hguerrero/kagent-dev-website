@@ -1,0 +1,337 @@
+export const metadata = {
+  title: "Give Your Java Agent Its Own Sandboxes with Agent Substrate",
+  publishDate: "2026-12-22T00:00:00Z",
+  description:
+    "Build a Java agent with Quarkus and LangChain4j that runs the code it writes in Agent Substrate sandboxes: one per conversation, suspended when idle, restored when the code kills them.",
+  author: "Hugo Guerrero",
+  authorIds: ["hugoguerrero"],
+};
+
+# Give Your Java Agent Its Own Sandboxes with Agent Substrate
+
+![A Java agent that runs the code it writes in Agent Substrate sandboxes, one per conversation](/images/blog/java-agent-substrate-sandboxes/00-hero.png)
+
+*A hands-on tutorial. You run a Quarkus and LangChain4j agent on your laptop, and it creates, suspends, resumes, and repairs its own Agent Substrate sandboxes through the ate-api. No kagent install needed.*
+
+An agent that writes code needs a place to run it. That place should not be the agent's own process. Generated code can loop forever, fill the disk, or exit the interpreter. It should run somewhere that is isolated, that you can limit, and that you can throw away.
+
+Most of the examples you will find for this are in Python. A lot of teams run on the JVM. They want to write the agent in the language and framework they already ship and operate, and still get a proper sandbox.
+
+This post shows how. The agent is a small Java service built with [Quarkus](https://quarkus.io) and [LangChain4j](https://docs.langchain4j.dev). It never runs generated code itself. For each conversation it asks [Agent Substrate](https://github.com/agent-substrate/substrate) for a sandbox, sends the code there, and gives the output back to the model.
+
+## Where this fits with kagent
+
+If you have read about kagent and Agent Substrate, you know the split: **kagent decides what an agent does, and Agent Substrate decides where it runs.** In [Build a Personal AI Assistant with kagent and Agent Substrate](/blog/personal-ai-assistant-kagent-agent-substrate), kagent is the car and Substrate is the engine. The agent runs *inside* a Substrate sandbox.
+
+This post shows the other direction. The agent runs *outside*, on your laptop or in your own service, and it **rents sandboxes from the engine** through the same API that kagent uses. That is the pattern to use when you already have an agent and you want it to run untrusted code, or when you are building your own platform on top of Substrate.
+
+Both directions use the same ideas: actors, snapshots, atespaces, and a worker pool. If you want the background first, read [Kagent and Agent Substrate: Running AI Agent Sandboxes on Kubernetes](/blog/kagent-agent-substrate-sandboxes).
+
+## What you will build
+
+You will:
+
+1. Set up a worker pool, a sandbox image, and a narrow identity for the agent.
+2. Run the Java agent on your laptop and chat with it.
+3. Watch its sandbox suspend when the chat goes quiet, and come back with its variables intact.
+4. See what happens when generated code kills the sandbox process.
+5. Read the Java that does all of this, so you can do the same in your own agent.
+
+Everything here comes from a working example, [`quarkus-langchain4j-sandbox-agent`](https://github.com/hguerrero/agentsubstrate-examples/tree/main/quarkus-langchain4j-sandbox-agent). This post is the guided tour.
+
+## Before you begin
+
+You need:
+
+- **A Kubernetes cluster with Agent Substrate v1.0.1 or v1.1.0.** A local `kind` cluster is enough. The [repo README](https://github.com/hguerrero/agentsubstrate-examples#install-agent-substrate-on-kind) has the exact install commands. For the general case, see [Install Agent Substrate on Any Kubernetes Cluster](/blog/install-agent-substrate-any-cluster).
+- **The `kubectl-ate` plugin.** The repo README shows how to download it and check its checksum.
+- **On your machine:** Java 17 or later, Docker, `kubectl`, `jq`, and `envsubst` (part of `gettext`). You do not need Maven: the project carries the Maven wrapper.
+- **An [Anthropic API key](https://console.anthropic.com/)** in `ANTHROPIC_API_KEY`.
+
+When you install Substrate, pass `--ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/ate-system/sa/atenet-client`. The router lets no client reach an actor unless its identity is on that list, and `kubectl ate proxy actor` presents this one. The repo README's install command already includes it.
+
+Get the code:
+
+```bash
+git clone https://github.com/hguerrero/agentsubstrate-examples ~/git/agentsubstrate-examples
+cd ~/git/agentsubstrate-examples/quarkus-langchain4j-sandbox-agent
+```
+
+## How it works
+
+![A diagram of the two paths from the agent to a sandbox. The Quarkus agent on your laptop sends lifecycle calls over gRPC with a bearer token to ate-api-server, through kubectl port-forward. It sends the code to run as HTTP POST to a local kubectl ate proxy actor process, which connects over mTLS to the atenet-router, which reaches the actors in the WorkerPool.](/images/blog/java-agent-substrate-sandboxes/01-architecture.png)
+
+There are two paths from the agent to a sandbox, and they use different credentials.
+
+**The control plane is `ate-api`, over gRPC.** The agent creates, resumes, suspends, reverts, and deletes actors with it. It authenticates with a bearer token for a Kubernetes ServiceAccount. Substrate does not expose `ate-api` outside the cluster, so you port-forward it to `localhost:8443`.
+
+**The data plane is the router.** Running code means sending HTTP to the process inside the actor, and `ate-api` has no call for that. Traffic goes through `atenet-router`, which only accepts mTLS clients on its allow-list. `kubectl ate proxy actor` gets that certificate and opens a local port. The agent starts one proxy per sandbox and sends its requests to that port.
+
+The agent's concepts map to Substrate's like this:
+
+| In the agent | In Substrate |
+| :--- | :--- |
+| A chat session | An `Actor`, named `sbx-<session>-<hash>` |
+| The sandbox image and its size | An `ActorTemplate`, with the image pinned by digest |
+| "Run this code" | `POST /exec` to a Python server inside the actor, through the router |
+| Idle for 60 seconds | `SuspendActor`: memory and disk go to a snapshot and the worker is freed |
+| The next message | `ResumeActor`: the snapshot is restored onto a warm worker |
+| Idle for 30 minutes | `DeleteActor`: the actor and its snapshot are removed |
+| The sandbox died | `RevertActor`, then `ResumeActor` |
+| What the agent may do | An `editor` role on one atespace |
+
+## Step 1: Set up the cluster
+
+An administrator does this once. It builds the sandbox image, pushes it to a registry the cluster can pull from, and creates everything the agent needs.
+
+```bash
+export ATE_CONTEXT=kind-ate-examples
+./scripts/setup.sh
+```
+
+Use your own context name if it is not `kind-ate-examples`. The script does four things:
+
+1. **Builds and pushes the sandbox image.** It is a small Python HTTP server with `pandas` and `numpy`, and it runs as a non-root user. Substrate needs the image pinned by digest, so the script reads the digest from the push output.
+2. **Applies a `WorkerPool`.** Two warm gVisor workers, in their own namespace. This is a Kubernetes resource.
+3. **Creates an atespace and an `ActorTemplate`.** The atespace `java-agent` is the isolation boundary for the example. The template `python-sandbox` says which image to run and how much memory and CPU to give it. It is not a Kubernetes resource: it goes through the Substrate API. The script waits for Substrate to take the golden snapshot, which is the state every new sandbox starts from.
+4. **Creates the agent's identity.** A ServiceAccount, `ate-users/sandbox-agent`, with the `editor` role on the `java-agent` atespace and nothing else.
+
+The template is worth a look. Two parts of it matter here:
+
+```yaml
+containers:
+- name: sandbox
+  image: ${SANDBOX_IMAGE}        # must be pinned by digest
+  wakeupProbe:                   # ResumeActor returns only once this answers 200
+    httpGet:
+      path: /healthz
+      port: 8080
+snapshotConfig:
+  # MEMORY keeps processes and RAM, so Python variables survive suspend and resume.
+  preferredFidelity: SNAPSHOT_FIDELITY_MEMORY
+```
+
+The wakeup probe tells Substrate when the sandbox is ready: the resume call only returns after `/healthz` answers. The snapshot setting is the important one. With **memory** fidelity, a suspended sandbox keeps its running process, not just its files. The Python server inside keeps one namespace across calls, like a notebook, so a variable set in one message is still there in the next.
+
+## Step 2: Connect and run the agent
+
+The agent needs three things to reach `ate-api`: the CA that signed its certificate, a token, and a route. Open a terminal and run:
+
+```bash
+export ATE_CONTEXT=kind-ate-examples
+./scripts/credentials.sh      # writes .ate/ca.pem and .ate/token (valid 8 hours)
+./scripts/port-forward.sh     # leave it running: svc/api -> localhost:8443
+```
+
+In a second terminal, start the agent:
+
+```bash
+export ANTHROPIC_API_KEY=...
+export SUBSTRATE_KUBE_CONTEXT=kind-ate-examples   # the context kubectl ate proxy should use
+./mvnw package
+java -jar target/quarkus-app/quarkus-run.jar
+```
+
+The first build downloads about 480 MB of dependencies and runs the unit tests. The agent logs how many sandboxes it adopted at startup. On a fresh cluster the answer is none:
+
+```text
+adopted 0 existing sandbox(es) in atespace java-agent
+```
+
+## Step 3: Chat with it
+
+In a third terminal, start the chat client. The name you pass is the session id. It picks the chat memory and the sandbox.
+
+```bash
+./scripts/chat.sh alice
+```
+
+Ask it to do some work:
+
+![A terminal showing two chat turns. The first asks for the sum of the first 50 primes and the agent answers 5117. The second asks it to create a pandas DataFrame called df, and the agent answers with the mean score of 84.5. Each reply ends with the name of the sandbox, sbx-alice-2bd806c9, in state RUNNING.](/images/blog/java-agent-substrate-sandboxes/shot-01-chat.png)
+
+The agent did not compute those numbers. The model wrote Python, and the agent ran it in the sandbox `sbx-alice-2bd806c9`. The first turn also created that sandbox. The agent log shows the cost of that:
+
+```text
+sandbox sbx-alice-2bd806c9 created and resumed in 111 ms
+route to sbx-alice-2bd806c9 ready on http://127.0.0.1:51922 in 645 ms
+```
+
+The sandbox was created from the template's golden snapshot and resumed in about a tenth of a second. Opening the route, which starts a `kubectl ate proxy actor`, takes longer than the sandbox itself. The agent does that once per sandbox.
+
+## Step 4: Watch it suspend and resume
+
+Now stop talking to it. The agent suspends any sandbox that has been idle for 60 seconds. In another terminal, list the actors in the atespace:
+
+![Two runs of kubectl ate get actors for the java-agent atespace. In the first, sbx-alice and sbx-crash are RUNNING on worker pods and sbx-bob and sbx-demo are SUSPENDED with no worker. After 60 seconds without a message, all four are SUSPENDED with no worker.](/images/blog/java-agent-substrate-sandboxes/shot-02-suspend.png)
+
+Look at the first listing. Four sandboxes exist and only two hold a worker. (`sbx-demo` and `sbx-crash` come from the experiments later in this post, so you will not have them yet.) The suspended ones show `<none>` where the worker should be. A pool of two workers can serve more conversations than it has workers, because a conversation only needs a worker while it is working. After the idle minute, all four are suspended and the pool is free.
+
+Here is the whole life of a sandbox, from the first message to deletion:
+
+![A diagram of one sandbox's life. No actor, then CreateActor on the first message in 100 to 200 milliseconds plus 650 milliseconds for the route, then RUNNING, then SuspendActor after 60 seconds idle in 110 to 180 milliseconds, then SUSPENDED with no worker held, then ResumeActor on the next message in 60 to 140 milliseconds, then RUNNING with the same process, then DeleteActor after 30 minutes idle. Three cards below explain what a snapshot keeps, what the agent does by itself, and what happens when the agent restarts. A dashed box at the bottom shows the crash path.](/images/blog/java-agent-substrate-sandboxes/02-lifecycle.png)
+
+Now ask a follow-up in the same session. The DataFrame was created before the suspend:
+
+![A terminal showing the follow-up question, who has the highest score in df and what the median is. The agent answers Bob with 92 and a median of 84.5. Below it, the agent log shows the sandbox being suspended after 69 seconds idle and resumed in 135 milliseconds.](/images/blog/java-agent-substrate-sandboxes/shot-03-resume.png)
+
+The agent answered from `df`, which was created before the suspend. It was not rebuilt from the conversation. The agent log shows the suspend, and the resume took 135 milliseconds. The log says the sandbox was idle for 69 seconds, not 60, because the agent checks for idle sandboxes every 15 seconds.
+
+You can see the same thing without a model. The agent has a small REST API for driving a sandbox directly:
+
+![A terminal running curl commands against the agent. It runs x = 41 in the demo sandbox, reads its status, which shows process id 1, a boot time and an uptime of 137.6 seconds, suspends the sandbox, runs x += 1 which prints 42, and reads the status again, which shows the same process id, the same boot time and an uptime of 137.8 seconds.](/images/blog/java-agent-substrate-sandboxes/shot-05-lifecycle.png)
+
+Compare the two status calls. They show the same `pid`, the same `bootTime`, and the variable `x` still defined. The sandbox's own uptime moved from 137.6 to 137.8 seconds across a suspend and a resume. The process did not restart. It was frozen, and then it continued. That is what a memory snapshot gives you, and it is why the agent can treat the sandbox like a notebook that never closes.
+
+## Step 5: Check that sessions are isolated
+
+Each session has its own actor. Open a second chat and ask it about the first one's data:
+
+```bash
+./scripts/chat.sh bob
+```
+
+![A terminal showing the agent running print(df) in a new session called bob. It fails with a NameError, name df is not defined, and the agent explains that nothing in this session created a DataFrame. The sandbox is sbx-bob-81b637d8.](/images/blog/java-agent-substrate-sandboxes/shot-04-isolation.png)
+
+Bob got his own sandbox, `sbx-bob-81b637d8`, and it has no `df`. The model cannot reach Alice's sandbox on purpose or by accident. It never sees the session id: LangChain4j fills it in for each tool call, and you will see how in a moment.
+
+## What the agent is allowed to do
+
+The agent does not run with a cluster-admin kubeconfig. It runs with the token of the `sandbox-agent` ServiceAccount, and that account has one role: `editor` on the `java-agent` atespace. Try its token yourself:
+
+![A terminal running kubectl ate with the agent's own token. Listing actors in the java-agent atespace works. Creating a new atespace fails with PermissionDenied: the principal lacks can_create_atespace on global:root. Listing actors across all atespaces fails with PermissionDenied: the principal lacks can_list_actors on global:root.](/images/blog/java-agent-substrate-sandboxes/shot-06-permissions.png)
+
+It can manage actors in its own atespace. It cannot create atespaces, and it cannot see anyone else's actors. If the agent has a bug, or its token leaks, the damage stops at one atespace. The whole policy is one short file, `manifests/agent-access.yaml`.
+
+The sandbox itself is closed in the same way. The code runs in a gVisor sandbox as an unprivileged user, and the actor has **no network**: a DNS lookup of `example.com` from inside it fails with `Name or service not known`. That is why the image carries `pandas` and `numpy` already. To let a sandbox reach a host, you attach an egress policy to it. The [egress policy walkthrough](/blog/kagent-policies-ui-egress-policy-walkthrough) shows how egress policies work in kagent.
+
+One more thing about credentials. The control plane uses the ServiceAccount token. The data plane is different: `kubectl ate proxy actor` creates a client certificate through a `PodCertificateRequest`, so the person or process that runs the agent needs a kubeconfig that is allowed to do that. That fits a laptop. For a production service, the [Substrate docs](https://github.com/agent-substrate/substrate/blob/v1.0.1/docs/reference/api-guide.md#workload-connectivity) describe putting your own authenticating proxy in front of the router. In the example, that would replace one class, `ActorProxy`.
+
+## How the Java works
+
+Now the code. It has three layers: the agent, the sandbox manager, and a thin client for `ate-api`.
+
+![A sequence diagram of one chat turn. 1: you post to the agent. 2: the agent sends messages and tool definitions to the model. 3: the model replies with a tool call, runPython. 4: the agent calls GetActor, CreateActor and ResumeActor on ate-api, skipped when the sandbox is already running. 5: the agent posts the code to the sandbox actor through the router. 6: the actor returns stdout, stderr and the exit code. 7: the agent sends the tool result to the model. 8: the model sends its final answer. 9: the agent replies to you with the sandbox state.](/images/blog/java-agent-substrate-sandboxes/03-turn.png)
+
+### The agent
+
+LangChain4j turns an interface into an agent. `CodingAgent` has one method. The `@MemoryId` is the session id, so each session gets its own chat memory:
+
+```java
+@RegisterAiService(tools = SandboxTools.class)
+public interface CodingAgent {
+
+    @SystemMessage("""
+            You are a careful coding and data-analysis assistant. You have a private Linux sandbox
+            where you can run Python and shell commands.
+            ...
+            """)
+    String chat(@MemoryId String sessionId, @UserMessage String message);
+}
+```
+
+Quarkus implements the interface and runs the tool-calling loop for you. The model asks for a tool, your code runs it, and the result goes back, until the model gives a final answer. The tools are plain methods:
+
+```java
+@Tool("Run Python code in your sandbox and return its output. The interpreter keeps its state "
+        + "between calls, like a notebook: variables, imports and functions you define stay available. "
+        + "Use print() to see values. pandas and numpy are installed. There is no internet access.")
+public String runPython(@ToolMemoryId String sessionId, @P("Python source code to run") String code) {
+    return run(sessionId, "python", code);
+}
+```
+
+Look at the first parameter. `@ToolMemoryId` tells LangChain4j to fill in the session id from the chat. It is not part of the tool's schema, so the model cannot see it and cannot change it. That is what keeps one session out of another one's sandbox. There are four tools: run Python, run a shell command, write a file, and read a file.
+
+If a tool fails, the agent returns the failure to the model as text. The model can explain it or try something else. It does not crash the chat.
+
+### The sandbox manager
+
+`SandboxManager` holds one sandbox per session. Its job is to make sure that when a tool runs, the actor is running. This is the heart of it:
+
+```java
+switch (actor.state()) {
+    case SUSPENDED -> {
+        actor = api.resume(sb.actorName);
+        ...
+    }
+    case CRASHED -> {
+        actor = api.revert(sb.actorName);
+        ...
+    }
+    case RESUMING, SUSPENDING, REVERTING -> {
+        sleep(500);
+        actor = refetch(sb);
+    }
+    ...
+}
+```
+
+If the actor does not exist, it creates it from the template first. If it is suspended, it resumes it. If it is in the middle of a change, it waits. A scheduled job runs every 15 seconds and suspends or deletes sandboxes that have been idle too long. When the agent stops, it suspends every sandbox it has running. When it starts, it lists the actors with its prefix and picks them up again. Since the actor name comes from the session id, a restarted agent finds the same sandbox for the same session.
+
+The timings are settings, not code:
+
+```properties
+substrate.sandbox.idle-suspend=${SANDBOX_IDLE_SUSPEND:60s}
+substrate.sandbox.idle-delete=${SANDBOX_IDLE_DELETE:30m}
+```
+
+### The `ate-api` client
+
+You do not need a Substrate SDK to call `ate-api`. It is a gRPC service, and the example generates a Java client from the `.proto` file that ships with Substrate. Maven does it with the protobuf plugin. `AteApi` is a thin class on top, with one method per call the agent needs: `createActor`, `resume`, `suspend`, `revert`, `delete`, `getActor`, and `listActors`.
+
+There is one detail to get right with a Java client. Substrate signs its certificates with Ed25519. The `grpc-netty-shaded` library uses its own BoringSSL by default, and then the JDK rejects the chain with `Algorithm constraints check failed on signature algorithm: Ed25519`. Tell gRPC to use the JDK's TLS instead:
+
+```java
+SslContextBuilder ssl = GrpcSslContexts.configure(SslContextBuilder.forClient(), SslProvider.JDK);
+if (api.caFile().isPresent()) {
+    ssl.trustManager(api.caFile().get().toFile());
+}
+channel = builder.sslContext(ssl.build()).build();
+```
+
+The agent also reads the token file on every call, so when the 8-hour token expires you can run `scripts/credentials.sh` again and the agent keeps going without a restart.
+
+## When the code kills the process
+
+An agent that runs code written by a model will see code that breaks things. Here is the case that is easy to miss. If generated code exits the interpreter, the actor does **not** become `CRASHED`. It stays `RUNNING`, with nothing listening, and the router answers 503 from then on. A state check alone would never notice.
+
+![A diagram of crash recovery. Five steps: the code runs os._exit(3); the actor stays RUNNING and the router answers HTTP 503; the agent calls RevertActor to go back to the last snapshot; it calls ResumeActor in about 70 milliseconds; and the tool result tells the model what was lost. Below, two timelines. By default, snapshots are taken when the session goes idle, so a crash loses every run since the last one. With SANDBOX_CHECKPOINT_EVERY_RUN set to true, a snapshot is taken after each run, so a crash loses only the run that crashed.](/images/blog/java-agent-substrate-sandboxes/04-crash.png)
+
+So the agent treats a failed request as the signal. A 5xx or a dropped connection means the sandbox is unhealthy:
+
+```java
+// The router answered 5xx or the connection dropped mid-run: the process died.
+throw recover(sb, e);
+```
+
+`recover` reverts the actor to its last snapshot, resumes it, and tells the model what happened. It does **not** run the code again, because code that killed the process once would do it again. Run it yourself:
+
+![A terminal showing a crash and its recovery. A marker is set to before and the sandbox is suspended, which takes a snapshot. Then the marker is set to after and os._exit(3) kills the interpreter. The agent returns HTTP 502 with a message: the sandbox stopped responding while running this code, so it was restored to its last snapshot, and variables and files created since then are gone. Printing the marker afterwards shows before.](/images/blog/java-agent-substrate-sandboxes/shot-07-crash.png)
+
+The model gets a clear message: the sandbox was restored to its last snapshot, and what was created since is gone. It can start again from there. The sandbox forgot the second assignment, and printed `before`.
+
+Revert goes back to the **last snapshot**, and by default that is the last idle suspend. A model that worked for twenty steps and then crashed the interpreter would lose all twenty. If that matters to you, set `SANDBOX_CHECKPOINT_EVERY_RUN=true`. The agent then takes a snapshot after every successful run, a suspend and a resume that cost about 0.2 seconds, and a crash loses only the run that crashed. It is off by default because it adds that cost to every call.
+
+## Clean up
+
+Stop the agent with Ctrl-C. It suspends its running sandboxes before it exits. Then delete the sandboxes and the example's resources:
+
+```bash
+for s in $(kubectl ate --context "$ATE_CONTEXT" get actors -a java-agent -o json | jq -r '.actors[].metadata.name'); do
+  kubectl ate --context "$ATE_CONTEXT" delete actor "$s" -a java-agent
+done
+kubectl ate --context "$ATE_CONTEXT" delete actor-template python-sandbox -a java-agent
+kubectl ate --context "$ATE_CONTEXT" delete atespace java-agent
+kubectl --context "$ATE_CONTEXT" delete -f manifests/workerpool.yaml
+kubectl --context "$ATE_CONTEXT" delete namespace ate-users
+```
+
+## Where to go from here
+
+- **Swap the model.** The agent uses the Anthropic extension. Quarkus LangChain4j has extensions for OpenAI, Gemini, Ollama, and others. Change the dependency in `pom.xml` and the `quarkus.langchain4j.*` properties. The sandbox side does not change.
+- **Change what runs inside.** The sandbox is a Python server in a container image. Put your own tools, data, or language runtimes in the image, publish a new template, and point the agent at it with `SUBSTRATE_TEMPLATE`.
+- **Open the network, one host at a time.** Attach an egress policy so the sandbox can reach the package index or an internal API, and nothing else.
+- **Compare the other direction.** Read [Build a Personal AI Assistant with kagent and Agent Substrate](/blog/personal-ai-assistant-kagent-agent-substrate) to see an agent that lives inside the sandbox, and [Not All Agent Sandboxes Are Created Equally](/blog/agent-sandboxes-four-axes) for how Substrate compares with other sandboxes.
+
+The full example, with the manifests, scripts, and tests, is in [agentsubstrate-examples](https://github.com/hguerrero/agentsubstrate-examples).

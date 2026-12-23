@@ -9,6 +9,15 @@ import { BlogIndex, type BlogCardPost, type Category } from "@/components/blog/b
 
 const posts: { slug: string; publishDate: string; title: string; description: string; authorId: string; category: Category; image?: string }[] = [
     {
+        slug: 'java-agent-substrate-sandboxes',
+        image: '/images/blog/thumbnails/java-agent-substrate-sandboxes.webp',
+        publishDate: '2026-12-22',
+        title: 'Give Your Java Agent Its Own Sandboxes with Agent Substrate',
+        description: 'Build a Java agent with Quarkus and LangChain4j that runs the code it writes in Agent Substrate sandboxes: one per conversation, suspended when idle, restored when the code kills them.',
+        authorId: 'hugoguerrero',
+        category: 'Tutorial',
+    },
+    {
         slug: 'kagent-1-1-agent-guardrails',
         image: '/images/blog/thumbnails/kagent-1-1-agent-guardrails.webp',
         publishDate: '2026-12-21',
